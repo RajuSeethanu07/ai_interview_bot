@@ -1,67 +1,75 @@
 r"""
-check_report.py — quick verification that interview reports are landing in
-Marketplace.aiInterview. Run after an interview:
+check_report.py — verify the interview report was written into the candidate's
+entry in Marketplace.recruiterAddProfiles.
 
+Usage:
     .\venv\Scripts\Activate.ps1
-    python check_report.py            # show the latest report
-    python check_report.py --count    # just show how many reports exist
+    python check_report.py <contestId> <recruiterId> <jsId>
 """
 
 from __future__ import annotations
 
-import os
-import sys
 import json
-from datetime import datetime, timezone
+import sys
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:  # noqa: BLE001
+    pass
 
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(dotenv_path="D:/ai_interview/.env")
 
+import os
+from bson import ObjectId
 from pymongo import MongoClient
 
 URI = os.environ["MONGODB_URI"]
 DB = os.environ.get("MONGODB_DB", "Marketplace")
-COLL = os.environ.get("REPORTS_COLLECTION", "aiInterview")
-
-
-def _default(o):
-    if isinstance(o, datetime):
-        return o.isoformat()
-    return str(o)
+COLL = os.environ.get("PROFILES_COLLECTION", "recruiterAddProfiles")
 
 
 def main() -> None:
+    if len(sys.argv) < 4:
+        print("Usage: python check_report.py <contestId> <recruiterId> <jsId>")
+        return
+    contest_id, recruiter_id, js_id = sys.argv[1], sys.argv[2], sys.argv[3]
+
     client = MongoClient(URI, serverSelectionTimeoutMS=8000)
-    coll = client[DB][COLL]
-    total = coll.count_documents({})
-    print(f"DB={DB}  collection={COLL}  total_reports={total}")
-
-    if "--count" in sys.argv:
+    doc = client[DB][COLL].find_one({
+        "contestId": ObjectId(contest_id),
+        "recruiterId": ObjectId(recruiter_id),
+        "jobseekerDetails.jsId": ObjectId(js_id),
+    })
+    if not doc:
+        print("No recruiterAddProfiles doc matched those IDs.")
         return
-    if total == 0:
-        print("No reports yet. Run an interview first.")
+
+    js = next(
+        (j for j in doc.get("jobseekerDetails", []) if str(j.get("jsId")) == js_id),
+        None,
+    )
+    if not js:
+        print("Matched doc, but jsId not found in jobseekerDetails.")
         return
 
-    doc = coll.find_one(sort=[("created_at", -1)])
-    print("\n=== LATEST REPORT ===")
-    print(f"session_id : {doc.get('session_id')}")
-    print(f"contest_id : {doc.get('contest_id')}")
-    print(f"js_id      : {doc.get('js_id')}")
-    print(f"created_at : {doc.get('created_at')}")
-    print(f"emp_status : {doc.get('emp_status')}  prescreening_status: {doc.get('prescreening_status')}")
-    if doc.get("error"):
-        print(f"ERROR FIELD: {doc['error']}")
-    rep = (doc.get("report") or {}).get("prescreeningreport")
-    if rep:
-        stats = rep.get("interview_statistics", {})
-        print(f"questions  : {stats.get('total_questions')}  overall_score: {stats.get('overall_score')}")
-        print(f"recommendation: {rep.get('ai_analysis', {}).get('recommendation')}")
-        print(f"detailed_qa items: {len(rep.get('detailed_qa', []))}")
-    else:
-        print("(no prescreeningreport body — likely empty transcript)")
-    print("\n=== FULL DOC ===")
-    print(json.dumps(doc, indent=2, default=_default))
+    print("=== CANDIDATE ENTRY ===")
+    print("name          :", js.get("firstName"), js.get("lastName"))
+    print("copilotScore  :", js.get("copilotScore"))
+    print("prescreeningStatus:", js.get("prescreeningStatus"))
+    print("empStatus     :", js.get("empStatus"))
+    rep = js.get("prescreeningreport")
+    if not rep:
+        print("(no prescreeningreport yet)")
+        return
+    stats = rep.get("interview_statistics", {})
+    print("overall_score :", stats.get("overall_score"))
+    print("questions     :", stats.get("total_questions"))
+    print("recommendation:", rep.get("ai_analysis", {}).get("recommendation"))
+    print("detailed_qa items:", len(rep.get("detailed_qa", [])))
+    print("\n=== FULL prescreeningreport ===")
+    print(json.dumps(rep, indent=2, default=str))
 
 
 if __name__ == "__main__":

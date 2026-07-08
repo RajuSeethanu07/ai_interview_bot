@@ -47,7 +47,6 @@ from livekit.agents import (
 
 import gemini_live_client
 import report_generator
-import storage
 from storage import close_stores, init_stores, mongo_store, redis_store
 
 logging.basicConfig(level=logging.INFO)
@@ -61,10 +60,11 @@ for _noisy in ("pymongo", "asyncio", "urllib3", "websockets", "botocore", "boto3
 MAX_DURATION = int(os.environ.get("INTERVIEW_MAX_DURATION_SECONDS", "1800"))
 MAX_QUESTIONS = int(os.environ.get("INTERVIEW_MAX_QUESTIONS", "12"))
 MIN_QUESTIONS = int(os.environ.get("INTERVIEW_MIN_QUESTIONS", "5"))
-# Silent-candidate handling: nudge after N seconds of no candidate speech, end
-# the interview if silence continues past the end threshold.
-SILENCE_NUDGE_S = int(os.environ.get("SILENCE_NUDGE_SECONDS", "25"))
-SILENCE_END_S = int(os.environ.get("SILENCE_END_SECONDS", "50"))
+# Silence handling (based on candidate SPEECH activity, not finalized answers):
+# nudge after N seconds with no speech, end if silence continues past the end
+# threshold. A long/continuous answer keeps resetting the timer (they're speaking).
+SILENCE_NUDGE_S = int(os.environ.get("SILENCE_NUDGE_SECONDS", "20"))
+SILENCE_END_S = int(os.environ.get("SILENCE_END_SECONDS", "60"))
 # The 3.1 Live model has no generate_reply, so Tara can't speak proactively.
 # We inject these as COMPLETED user turns (turn_complete=True) straight into the
 # Gemini session to trigger her greeting and her goodbye. Both are filtered out
@@ -119,6 +119,18 @@ REASK_PHRASES = (
     "it seems like i missed",
     "i missed something",
     "i was asking",
+    # silence-nudge / check-in turns — not new questions
+    "still with me",
+    "still there",
+    "just checking in",
+    "are you still there",
+    "take your time",
+    "when you're ready",
+    "when you are ready",
+    "need a moment",
+    "heard my last question",
+    "let me know when you're ready",
+    "ready to hear",
 )
 
 
@@ -163,35 +175,42 @@ def _structured_jd_text(job_details: dict[str, Any]) -> str:
     """Build readable JD text from the structured contest.jobDetails object."""
     if not job_details:
         return ""
+
+    def _stringify(val: Any) -> str:
+        """Safely turn a JD field into text — handles strings, and lists that may
+        contain strings OR dicts (e.g. locations = [{label,value,...}, ...])."""
+        if isinstance(val, list):
+            items = []
+            for it in val:
+                if isinstance(it, str):
+                    items.append(it.strip())
+                elif isinstance(it, dict):
+                    items.append(str(it.get("label") or it.get("value") or "").strip())
+                else:
+                    items.append(str(it).strip())
+            return ", ".join(i for i in items if i)
+        if isinstance(val, dict):
+            return str(val.get("label") or val.get("value") or "").strip()
+        return str(val).strip()
+
     parts: list[str] = []
     if job_details.get("jobTitle"):
-        parts.append(f"Job Title: {job_details['jobTitle']}")
+        parts.append(f"Job Title: {_stringify(job_details['jobTitle'])}")
     for label, key in (("Experience", "experience"), ("Employment", "empType"),
                        ("Mode of Work", "modeOfWork"), ("Locations", "locations")):
         val = job_details.get(key)
         if val:
-            parts.append(f"{label}: {', '.join(val) if isinstance(val, list) else val}")
+            s = _stringify(val)
+            if s:
+                parts.append(f"{label}: {s}")
     if job_details.get("mustHaveSkills"):
-        parts.append("Must-have skills: " + ", ".join(job_details["mustHaveSkills"]))
+        parts.append("Must-have skills: " + _stringify(job_details["mustHaveSkills"]))
     if job_details.get("goodToHave"):
-        parts.append("Good to have: " + ", ".join(job_details["goodToHave"]))
+        parts.append("Good to have: " + _stringify(job_details["goodToHave"]))
     if job_details.get("shortDescription"):
-        parts.append("\nDescription:\n" + job_details["shortDescription"])
+        parts.append("\nDescription:\n" + str(job_details["shortDescription"]))
     return "\n".join(parts)
 
-
-def _insights_text(insights: dict[str, Any]) -> str:
-    """Summarize prior automated screening so Tara can probe gaps."""
-    if not insights:
-        return ""
-    parts: list[str] = []
-    if insights.get("keyStrengths"):
-        parts.append("Strengths: " + ", ".join(insights["keyStrengths"]))
-    if insights.get("keyGaps"):
-        parts.append("Potential gaps to probe: " + ", ".join(insights["keyGaps"]))
-    if insights.get("notes"):
-        parts.append("Notes: " + insights["notes"])
-    return "\n".join(parts)
 
 
 def _parse_job_metadata(ctx: JobContext) -> dict[str, Any]:
@@ -233,8 +252,19 @@ class TaraInterviewer(Agent):
         self._ending = False
         self.end_requested = asyncio.Event()
         self.end_reason = "completed"
-        # Last time the candidate spoke (monotonic secs) — for the silence watchdog.
-        self.last_candidate_ts = time.monotonic()
+        # Final-question handling: when the max-th question is asked we DON'T end
+        # immediately — we wait for the candidate to answer it, then end.
+        self._final_asked = False
+        self._final_end_task: asyncio.Task | None = None
+        # True once Tara has delivered a closing/goodbye — used to drop any
+        # duplicate goodbye turn and to skip injecting a second closing.
+        self.said_farewell = False
+        # Last time the candidate was SPEAKING (monotonic) — for the silence
+        # watchdog. Updated on user_state_changed == "speaking".
+        self.last_speech_ts = time.monotonic()
+        # True while the candidate is actively speaking — the watchdog must
+        # NEVER nudge mid-answer, even for a long continuous monologue.
+        self.user_speaking = False
 
     # ---- hard question-count enforcement --------------------------------
     def note_tara_turn(self, text: str) -> None:
@@ -256,6 +286,7 @@ class TaraInterviewer(Agent):
         if self._tara_turns > 1 and not is_qa_phase:
             if any(m in lower for m in FAREWELL_MARKERS):
                 logger.info("Farewell detected in Tara's turn; ending interview.")
+                self.said_farewell = True
                 asyncio.create_task(self._force_end("completed"))
                 return
 
@@ -268,8 +299,32 @@ class TaraInterviewer(Agent):
             self.question_count += 1
             logger.info("Question %d/%d (session=%s)",
                         self.question_count, self._max_questions, self._session_id)
-            if self.question_count >= self._max_questions:
+            if self.question_count == self._max_questions:
+                # Final question asked — wait for the candidate to answer it,
+                # then end (handled in note_candidate_turn). Do NOT end now.
+                self._final_asked = True
+                logger.info("Final question asked; awaiting candidate's answer before ending.")
+            elif self.question_count > self._max_questions:
+                # Overshoot backstop — she asked beyond the cap without concluding.
                 asyncio.create_task(self._force_end("question_limit"))
+
+    def note_candidate_turn(self) -> None:
+        """Called per candidate utterance. After the final question is asked, the
+        candidate's answer to it triggers the end — debounced so multi-chunk
+        answers finish before we conclude."""
+        if self._ending or not self._final_asked:
+            return
+        if self._final_end_task and not self._final_end_task.done():
+            self._final_end_task.cancel()  # more of the answer arrived → wait again
+        self._final_end_task = asyncio.create_task(self._end_after_final_answer())
+
+    async def _end_after_final_answer(self) -> None:
+        try:
+            await asyncio.sleep(4)  # let the final answer settle (chunks stop)
+        except asyncio.CancelledError:
+            return
+        logger.info("Final answer received; ending interview (question_limit).")
+        await self._force_end("question_limit")
 
     async def _force_end(self, reason: str) -> None:
         if self._ending:
@@ -355,16 +410,58 @@ def _wire_transcript_capture(
             if mapped == "candidate" and _is_non_english(clean):
                 logger.info("Dropped non-English candidate line: %r", clean[:60])
                 return
+            # Drop extra Tara turns after the closing: Gemini often emits the
+            # goodbye as two fragments ("...That concludes our" + "Thank you,
+            # Narayan,"). Once Tara has delivered a farewell, skip ANY further
+            # Tara turn (keyword or not) so the report shows one closing block.
+            if clean and mapped == "tara" and agent.said_farewell:
+                logger.info("Dropped extra Tara turn after farewell.")
+                return
             if clean:
-                if mapped == "candidate":
-                    agent.last_candidate_ts = time.monotonic()  # reset silence timer
+                # Any real utterance (candidate answer or Tara question) is
+                # activity — restart the silence clock so it counts only true
+                # dead air after the last thing said.
+                agent.last_speech_ts = time.monotonic()
                 asyncio.create_task(redis_store.append_transcript(session_id, mapped, clean))
                 asyncio.create_task(_publish_line(mapped, clean))
-                # Hard question cap is enforced on Tara's turns.
                 if mapped == "tara":
-                    agent.note_tara_turn(clean)
+                    agent.note_tara_turn(clean)       # question count / farewell
+                else:
+                    agent.note_candidate_turn()        # ends after final answer
         except Exception:  # noqa: BLE001
             logger.exception("Failed to capture transcript item.")
+
+    # Reset the silence timer on ANY conversation activity, so it only advances
+    # during TRUE dead air (Tara finished speaking AND the candidate is not
+    # speaking). Resets on:
+    #   - candidate speaking (user_state == speaking)
+    #   - any agent state change (Tara speaking/thinking/just-finished her turn)
+    # This prevents false nudges during Tara's own (long) greeting/question and
+    # never counts a long candidate answer as silence.
+    @session.on("user_state_changed")
+    def _on_user_state(ev) -> None:
+        # Reset on speaking (candidate talking) AND listening (candidate just
+        # STOPPED talking — a long answer must not eat the silence budget; the
+        # 20s clock should start only AFTER they finish, not when they began).
+        state = getattr(ev, "new_state", None)
+        agent.user_speaking = (state == "speaking")
+        if state in ("speaking", "listening"):
+            agent.last_speech_ts = time.monotonic()
+
+    # THE reliable "candidate is talking right now" signal. The Gemini Live
+    # plugin does NOT flip user_state to "speaking" during a normal answer — it
+    # only emits input_speech_started when interrupting Tara. But it DOES stream
+    # interim candidate transcription (is_final=False) as the candidate speaks,
+    # surfaced here as user_input_transcribed. Reset the silence clock on every
+    # chunk so a long or slow-starting answer is never mistaken for dead air.
+    @session.on("user_input_transcribed")
+    def _on_user_transcribed(ev) -> None:
+        agent.last_speech_ts = time.monotonic()
+        agent.user_speaking = not getattr(ev, "is_final", False)
+
+    @session.on("agent_state_changed")
+    def _on_agent_state(ev) -> None:
+        agent.last_speech_ts = time.monotonic()
 
     # Best-effort: persist Gemini Live session-resumption handle if surfaced.
     @session.on("session_resumption_updated")
@@ -545,6 +642,14 @@ async def entrypoint(ctx: JobContext) -> None:
         if report_state["done"]:
             return
         report_state["done"] = True
+        # This callback runs on a DIFFERENT event loop than the job. Rebind the
+        # Redis + Mongo clients to THIS loop, else motor/redis raise
+        # "Future attached to a different loop" and the report is lost.
+        try:
+            await redis_store.reconnect()
+            await mongo_store.reconnect()
+        except Exception:  # noqa: BLE001
+            logger.exception("Store reconnect (report loop) failed.")
         try:
             await report_generator.generate_report(
                 session_id,
@@ -592,56 +697,67 @@ async def entrypoint(ctx: JobContext) -> None:
         logger.warning("Greeting trigger failed; Tara may not speak first.")
         await mongo_store.save_audit("greeting_trigger_failed", session_id=session_id, level="warning")
 
-    # Reset the silence timer once the greeting is out (don't count connect time).
-    agent.last_candidate_ts = time.monotonic()
+    # Reset the silence timer after the greeting (don't count connect/greeting time).
+    agent.last_speech_ts = time.monotonic()
 
-    # ---- Silent-candidate watchdog: nudge, then end if still silent ----------
+    # ---- Silence watchdog (speech-activity based) ----------------------------
+    # Nudges the candidate after SILENCE_NUDGE_S of no speech; ends after
+    # SILENCE_END_S. Resets whenever the candidate speaks (user_state_changed ==
+    # "speaking"), so a long continuous answer never counts as silence.
     async def _silence_watchdog() -> None:
         nudged = False
         while not agent.end_requested.is_set():
             await asyncio.sleep(3)
             if agent._ending:
                 return
-            idle = time.monotonic() - agent.last_candidate_ts
-            if not nudged and idle >= SILENCE_NUDGE_S:
+            # Candidate is talking right now (even a long monologue) — never
+            # nudge; keep the clock pinned to now.
+            if agent.user_speaking:
+                agent.last_speech_ts = time.monotonic()
+                nudged = False
+                continue
+            idle = time.monotonic() - agent.last_speech_ts
+            if idle < SILENCE_NUDGE_S:
+                nudged = False          # candidate spoke recently → allow future nudge
+            elif not nudged and idle >= SILENCE_NUDGE_S:
                 nudged = True
-                logger.info("Candidate silent %.0fs; nudging.", idle)
+                logger.info("No speech for %.0fs; nudging.", idle)
                 await gemini_live_client.send_completed_user_turn(
                     realtime_model,
-                    "[The candidate has been silent for a while.] Gently check if they "
-                    "are still there and ask them to answer the question, or to say if "
-                    "they need a moment.",
+                    "[SYSTEM: The candidate has been silent for a while — they may "
+                    "still be thinking or mid-answer.] In ONE short, gentle sentence, "
+                    "check whether they are still there and want to continue. Do NOT "
+                    "ask a new question and do NOT move on to the next topic — keep "
+                    "your CURRENT question open and let them finish their answer.",
                     timeout=5,
                 )
+                # Count the next nudge / end-timeout from the nudge itself, not
+                # from the last utterance (else it could re-fire almost at once).
+                agent.last_speech_ts = time.monotonic()
             elif idle >= SILENCE_END_S:
-                logger.info("Candidate silent %.0fs; ending interview.", idle)
+                logger.info("No speech for %.0fs; ending interview.", idle)
                 agent.end_reason = "candidate_silent"
                 agent._ending = True
                 agent.end_requested.set()
                 return
-            # A candidate reply resets the timer -> allow nudging again.
-            if idle < SILENCE_NUDGE_S:
-                nudged = False
 
     watchdog_task = asyncio.create_task(_silence_watchdog())
 
-    # ---- Wait for end: tool call / question cap / candidate-left / timeout ----
-    timed_out = False
+    # ---- Wait for end: tool call / question cap / candidate-left / silence / timeout ----
     try:
         await asyncio.wait_for(agent.end_requested.wait(), timeout=MAX_DURATION)
     except asyncio.TimeoutError:
-        timed_out = True
         agent.end_reason = "timeout"
         logger.info("Interview hit hard timeout for session %s", session_id)
         await mongo_store.save_audit("interview_timeout", session_id=session_id, level="warning")
 
-    # Stop the silence watchdog.
     watchdog_task.cancel()
 
     # End immediately once a goodbye/closing has been given.
-    if agent.end_reason in ("candidate_left", "completed", "candidate_silent"):
-        # Tara already delivered her goodbye (farewell detected / end_interview
-        # tool / candidate left). End right away — show thank-you page now.
+    if agent.end_reason in ("candidate_left", "completed", "candidate_silent") or agent.said_farewell:
+        # Goodbye already delivered, or candidate is gone/silent — end right away.
+        # (said_farewell guards against injecting a 2nd closing on top of one
+        # Tara already spoke.)
         await asyncio.sleep(0.5)
     else:  # question_limit or timeout — Tara hasn't said goodbye yet.
         # Inject a brief closing, give it a moment, then end promptly.

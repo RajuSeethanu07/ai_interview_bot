@@ -19,7 +19,9 @@ export default function App() {
   const [recruiterId, setRecruiterId] = useState("");
   const [transcript, setTranscript] = useState([]); // finalized: [{role, text}]
   const [interim, setInterim] = useState(null); // {role, text} | null
+  const [muted, setMuted] = useState(false);
   const roomRef = useRef(null);
+  const micTrackRef = useRef(null);
   const audioElRef = useRef(null);
   const transcriptEndRef = useRef(null);
 
@@ -29,6 +31,7 @@ export default function App() {
   }, [transcript, interim]);
 
   const cleanup = useCallback(async () => {
+    micTrackRef.current = null;
     if (roomRef.current) {
       await roomRef.current.disconnect();
       roomRef.current = null;
@@ -39,6 +42,7 @@ export default function App() {
     setError("");
     setTranscript([]);
     setInterim(null);
+    setMuted(false);
     setStatus("connecting");
     try {
       const resp = await fetch(TOKEN_ENDPOINT, {
@@ -131,6 +135,7 @@ export default function App() {
         noiseSuppression: true,
       });
       await room.localParticipant.publishTrack(mic);
+      micTrackRef.current = mic;
 
       setStatus("live");
     } catch (e) {
@@ -145,6 +150,18 @@ export default function App() {
     await cleanup();
     setStatus("ended");
   }, [cleanup]);
+
+  const toggleMute = useCallback(async () => {
+    const track = micTrackRef.current;
+    if (!track) return;
+    if (track.isMuted) {
+      await track.unmute();
+      setMuted(false);
+    } else {
+      await track.mute();
+      setMuted(true);
+    }
+  }, []);
 
   const canStart = contestId.trim() && jsId.trim() && recruiterId.trim();
 
@@ -183,9 +200,17 @@ export default function App() {
               <span style={styles.liveDot} /> Live — speak naturally
             </div>
             <Conversation transcript={transcript} interim={interim} endRef={transcriptEndRef} />
-            <button style={{ ...styles.btn, background: "#b00020" }} onClick={stop}>
-              End interview
-            </button>
+            <div style={styles.btnRow}>
+              <button
+                style={{ ...styles.btn, marginTop: 0, background: muted ? "#b45309" : "#374151" }}
+                onClick={toggleMute}
+              >
+                {muted ? "🔇 Unmute" : "🎙 Mute"}
+              </button>
+              <button style={{ ...styles.btn, marginTop: 0, background: "#b00020" }} onClick={stop}>
+                End interview
+              </button>
+            </div>
           </>
         )}
 
@@ -286,6 +311,7 @@ const styles = {
     width: "100%", marginTop: 22, padding: "12px 16px", borderRadius: 10, border: "none",
     background: "#3b82f6", color: "#fff", fontSize: 16, cursor: "pointer",
   },
+  btnRow: { display: "flex", gap: 12, marginTop: 16 },
   liveBar: {
     marginTop: 12, display: "flex", alignItems: "center", gap: 8,
     color: "#4ade80", fontWeight: 600, fontSize: 15,

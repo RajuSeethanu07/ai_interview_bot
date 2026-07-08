@@ -36,8 +36,8 @@ SESSION_TTL = int(os.environ.get("SESSION_TTL_SECONDS", "7200"))  # 2 hours
 
 # Source collection names (override via env if your DB differs).
 CONTEST_COLLECTION = os.environ.get("CONTEST_COLLECTION", "contests")
-# Final interview report is saved here (Marketplace DB).
-REPORTS_COLLECTION = os.environ.get("REPORTS_COLLECTION", "aiInterview")
+# Final interview report is written into the candidate's entry here (Marketplace DB).
+PROFILES_COLLECTION = os.environ.get("PROFILES_COLLECTION", "recruiterAddProfiles")
 JOBSEEKER_COLLECTION = os.environ.get("JOBSEEKER_COLLECTION", "jobSeekerProfile")
 
 
@@ -72,9 +72,19 @@ class RedisStore:
             await self._r.ping()
             logger.info("Redis connected: %s", self._url)
 
+    async def reconnect(self) -> None:
+        """Force a fresh client on the CURRENT event loop (async clients are
+        bound to the loop they were created on; the shutdown callback runs on a
+        different loop than the job)."""
+        self._r = None  # abandon the old loop-bound client
+        await self.connect()
+
     async def close(self) -> None:
         if self._r is not None:
-            await self._r.aclose()
+            try:
+                await self._r.aclose()
+            except Exception:  # noqa: BLE001 — may be closing across loops
+                pass
             self._r = None
 
     # ---- keys -----------------------------------------------------------
@@ -106,11 +116,31 @@ class RedisStore:
 
     # ---- transcript (append-only list) ----------------------------------
     async def append_transcript(self, sid: str, role: str, text: str) -> None:
-        """Append one utterance. role = 'candidate' | 'tara'."""
-        if not text or not text.strip():
+        """Append one utterance. role = 'candidate' | 'tara'.
+
+        Consecutive utterances from the SAME speaker are merged into a single
+        block. VAD can finalize one spoken answer into several fragments (the
+        candidate pauses, then continues); those belong to one turn, so we fold
+        them into the previous entry instead of creating a new block.
+        """
+        text = (text or "").strip()
+        if not text:
             return
-        entry = {"role": role, "text": text.strip(), "ts": _utcnow()}
         key = self._transcript_key(sid)
+        last_raw = await self._r.lindex(key, -1)
+        if last_raw:
+            try:
+                last = json.loads(last_raw)
+            except (ValueError, TypeError):
+                last = None
+            if last and last.get("role") == role:
+                # Same speaker as the previous block → merge.
+                merged = f"{last.get('text', '').strip()} {text}".strip()
+                last["text"] = merged
+                await self._r.lset(key, -1, json.dumps(last))
+                await self._r.expire(key, self._ttl)
+                return
+        entry = {"role": role, "text": text, "ts": _utcnow()}
         await self._r.rpush(key, json.dumps(entry))
         await self._r.expire(key, self._ttl)
 
@@ -143,6 +173,13 @@ class MongoStore:
             await self._client.admin.command("ping")
             logger.info("MongoDB connected: db=%s", self._db_name)
 
+    async def reconnect(self) -> None:
+        """Force a fresh client on the CURRENT event loop. motor clients are
+        bound to their creation loop; the shutdown callback (where the report is
+        saved) runs on a different loop than the job."""
+        self._client = None  # abandon the old loop-bound client
+        await self.connect()
+
     @property
     def db(self):
         return self._client[self._db_name]
@@ -153,55 +190,42 @@ class MongoStore:
             self._client = None
 
     # ---- collections ----------------------------------------------------
-    async def save_report(self, report: dict[str, Any]) -> str:
+    async def save_report_to_profile(
+        self,
+        contest_id: str,
+        recruiter_id: str,
+        js_id: str,
+        prescreeningreport: dict[str, Any],
+        copilot_score: int,
+    ) -> bool:
         """
-        Upsert one report per (js_id, contest_id): a re-interview UPDATES the
-        existing document instead of creating a new one. created_at is kept from
-        the first run; updated_at is refreshed each time. If js_id/contest_id are
-        missing (e.g. a playground run), fall back to a plain insert.
-
-        Safety guard: a FAILED report (report is None / has an error) will NOT
-        overwrite an existing SUCCESSFUL report — a broken re-run can't erase a
-        good one. A successful report always replaces the previous.
+        Write the interview report into the candidate's entry in
+        `recruiterAddProfiles`. Matches the doc by contestId + recruiterId and
+        the jobseeker by jsId inside jobseekerDetails[], then updates that entry
+        in place (never creates a new record). Returns True if a record matched.
         """
-        now = datetime.now(timezone.utc)
-        coll = self.db[REPORTS_COLLECTION]
-        js_id = report.get("js_id")
-        contest_id = report.get("contest_id")
-
-        if js_id and contest_id:
-            key = {"js_id": js_id, "contest_id": contest_id}
-            is_failure = report.get("report") is None or bool(report.get("error"))
-
-            if is_failure:
-                existing = await coll.find_one(key)
-                # If a GOOD report already exists, keep it — don't clobber it.
-                if existing and existing.get("report") is not None and not existing.get("error"):
-                    logger.warning(
-                        "Skipping failed report save; keeping existing good report (js_id=%s).",
-                        js_id,
-                    )
-                    return str(existing["_id"])
-
-            report.pop("created_at", None)  # don't overwrite original created_at
-            report["updated_at"] = now
-            res = await coll.update_one(
-                key,
-                {"$set": report, "$setOnInsert": {"created_at": now}},
-                upsert=True,
+        res = await self.db[PROFILES_COLLECTION].update_one(
+            {
+                "contestId": _oid(contest_id),
+                "recruiterId": _oid(recruiter_id),
+                "jobseekerDetails.jsId": _oid(js_id),
+            },
+            {
+                "$set": {
+                    "jobseekerDetails.$.prescreeningreport": prescreeningreport,
+                    "jobseekerDetails.$.copilotScore": copilot_score,
+                    "jobseekerDetails.$.prescreeningStatus": "True",
+                    "jobseekerDetails.$.empStatus": "Submitted",
+                }
+            },
+        )
+        matched = res.matched_count > 0
+        if not matched:
+            logger.warning(
+                "No recruiterAddProfiles entry matched (contest=%s recruiter=%s js=%s).",
+                contest_id, recruiter_id, js_id,
             )
-            if res.upserted_id:
-                return str(res.upserted_id)
-            existing = await coll.find_one(key, {"_id": 1})
-            return str(existing["_id"]) if existing else ""
-
-        # No stable key -> keep old behavior (new doc each time).
-        report.setdefault("created_at", now)
-        res = await coll.insert_one(report)
-        return str(res.inserted_id)
-
-    async def get_candidate_profile(self, candidate_id: str) -> Optional[dict[str, Any]]:
-        return await self.db.candidates.find_one({"candidate_id": candidate_id})
+        return matched
 
     # ---- interview source lookups (contest JD + candidate resume) -------
     async def get_contest_jd(self, contest_id: str) -> dict[str, Any]:
@@ -271,19 +295,28 @@ class MongoStore:
             skills = [s.strip() for s in domain.split(",") if s.strip()]
         else:
             for s in parsed.get("SegregatedSkill", []) or []:
-                sk = s.get("Skill") or s.get("FormattedName")
+                if isinstance(s, dict):
+                    sk = s.get("Skill") or s.get("FormattedName")
+                elif isinstance(s, str):
+                    sk = s
+                else:
+                    sk = None
                 if sk:
                     skills.append(sk.strip())
 
         # ---- work experience (top-level work_experience[]) ----
         work: list[dict[str, Any]] = []
         for w in doc.get("work_experience", []) or []:
-            work.append({
-                "role": w.get("currentRole", "") or w.get("designation", ""),
-                "company": w.get("companyName", ""),
-                "start": w.get("startDate", ""),
-                "end": "Present" if w.get("isCurrentlyWorking") else (w.get("endDate") or ""),
-            })
+            if isinstance(w, dict):
+                work.append({
+                    "role": w.get("currentRole", "") or w.get("designation", ""),
+                    "company": w.get("companyName", ""),
+                    "start": w.get("startDate", ""),
+                    "end": "Present" if w.get("isCurrentlyWorking") else (w.get("endDate") or ""),
+                })
+            elif isinstance(w, str) and w.strip():
+                # Some profiles store work_experience as plain strings.
+                work.append({"role": w.strip(), "company": "", "start": "", "end": ""})
 
         summary = parsed.get("ExecutiveSummary", "") or ""
 
